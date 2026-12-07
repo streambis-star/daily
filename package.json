@@ -1,0 +1,10 @@
+{
+  "name": "daily",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "kokoro-js": "1.2.1",
+    "lamejs": "1.2.1"
+  }
+}

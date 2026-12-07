@@ -1,0 +1,115 @@
+name: run
+
+on:
+  schedule:
+    - cron: "40 19 * * *"
+    - cron: "15 20 * * *"
+    - cron: "50 20 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: run
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      go: ${{ steps.c.outputs.go }}
+      stamp: ${{ steps.c.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - id: c
+        env:
+          SOURCE_URL: ${{ secrets.SOURCE_URL }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          INFO=$(BAKE_NO_MAIN= node bake.mjs info) || { echo "source not ready"; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0; }
+          STAMP=$(echo "$INFO" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).stamp))')
+          EDITION=$(echo "$INFO" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).edition))')
+          TODAY=$(TZ=Asia/Seoul date +%Y-%m-%d)
+          echo "stamp=$STAMP" >> "$GITHUB_OUTPUT"
+          if [ "$EDITION" != "$TODAY" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "today's set is not out yet"; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          if gh release view "e-$STAMP" >/dev/null 2>&1; then
+            echo "already done"; echo "go=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          echo "go=true" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: check
+    if: needs.check.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/cache@v4
+        with:
+          path: node_modules
+          key: deps-v1-${{ hashFiles('package.json') }}
+      - env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"
+        run: |
+          if [ ! -d node_modules/kokoro-js ]; then npm install --no-audit --no-fund; fi
+      - env:
+          SOURCE_URL: ${{ secrets.SOURCE_URL }}
+          EXPECT_STAMP: ${{ needs.check.outputs.stamp }}
+          BUDGET_MINUTES: "58"
+        run: node bake.mjs run ${{ matrix.shard }} 20 out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.shard }}
+          path: out
+          retention-days: 2
+
+  publish:
+    needs: [check, render]
+    if: always() && needs.check.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: out
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          STAMP: ${{ needs.check.outputs.stamp }}
+        run: |
+          for f in out/stamp-*.txt; do
+            if [ "$(cat "$f")" != "$STAMP" ]; then echo "mixed sets"; exit 1; fi
+          done
+          rm -f out/stamp-*.txt
+          COUNT=$(find out -name '*.mp3' -size +1k | wc -l)
+          echo "clips: $COUNT"
+          if [ "$COUNT" -lt 100 ]; then echo "too few clips"; exit 1; fi
+          echo "$STAMP" > out/stamp.txt
+          (cd out && zip -qr ../audio.zip .)
+          gh release create "e-$STAMP" audio.zip --title "$STAMP" --notes "$COUNT clips" --latest
+          # keep only the newest 3 sets
+          gh release list --limit 50 --json tagName,createdAt -q 'sort_by(.createdAt) | reverse | .[3:] | .[].tagName' |
+            while read -r t; do gh release delete "$t" --yes --cleanup-tag; done
+      - name: Keep the schedule alive
+        run: |
+          date -u +"%Y-%m-%dT%H:%M:%SZ" > last_run.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add last_run.txt
+          git diff --cached --quiet || (git commit -m "update" && git push)
