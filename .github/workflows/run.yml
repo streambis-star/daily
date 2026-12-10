@@ -2,9 +2,9 @@ name: run
 
 on:
   schedule:
+    - cron: "20 18 * * *"
+    - cron: "50 18 * * *"
     - cron: "20 19 * * *"
-    - cron: "50 19 * * *"
-    - cron: "20 20 * * *"
   workflow_dispatch:
 
 permissions:
