@@ -9,6 +9,7 @@
 import fs from "fs";
 import path from "path";
 import vm from "vm";
+import crypto from "crypto";
 import { createRequire } from "module";
 
 const require = createRequire(import.meta.url);
@@ -20,6 +21,8 @@ const TITLE_GAP = 0.25; // seconds of silence after the title
 const MAX_PART = 240; // characters per model call (the model stops reading after ~27 s of speech)
 
 // ---------- text helpers (must match the page's own sentence split) ----------
+export const textHash = (parts) => crypto.createHash("sha256").update(parts.join("\n")).digest("hex");
+
 export function splitSentences(text) {
   const src = String(text || "");
   const parts = src.match(/[^.!?]+(?:[.!?]+["”’)\]]*)?\s*|[.!?]+\s*/g);
@@ -197,9 +200,11 @@ async function main() {
     const dir = path.join(outDir, task.voice, task.level);
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, `${task.id}.mp3`), encode(clip.samples, clip.rate));
+    // hash = fingerprint of the exact words this clip speaks (one line per part), so the page that uses the clip
+    // can check, before it goes live, that its words are the same
     fs.writeFileSync(
       path.join(dir, `${task.id}.json`),
-      JSON.stringify({ stamp: src.stamp, starts: clip.starts, duration: clip.duration })
+      JSON.stringify({ stamp: src.stamp, starts: clip.starts, duration: clip.duration, hash: textHash(task.parts) })
     );
     done++;
     if (done % 10 === 0) console.log(`${done}/${mine.length} clips · ${Math.round((Date.now() - started) / 1000)}s`);
