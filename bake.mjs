@@ -184,7 +184,8 @@ async function main() {
   const deadline = Date.now() + parseFloat(process.env.BUDGET_MINUTES || "55") * 60000;
 
   const { KokoroTTS } = await import("kokoro-js");
-  const tts = await KokoroTTS.from_pretrained("onnx-community/Kokoro-82M-v1.0-ONNX", { dtype: "q8", device: "cpu" });
+  // full-size model (fp32): on these machines it rendered the same C1 set in 989 s against 2038 s for q8 (12/21 test)
+  const tts = await KokoroTTS.from_pretrained("onnx-community/Kokoro-82M-v1.0-ONNX", { dtype: "fp32", device: "cpu" });
   const encode = makeEncoder();
   fs.mkdirSync(outDir, { recursive: true });
   fs.writeFileSync(path.join(outDir, `stamp-${shard}.txt`), src.stamp);
