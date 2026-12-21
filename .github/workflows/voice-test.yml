@@ -1,0 +1,50 @@
+name: voice-test
+
+# Manual timing test only. Renders one level in one voice two ways (q8 = the daily model, fp32 = the full-size model)
+# and keeps the times and a few samples. It publishes no release and does not touch the daily run.
+on:
+  workflow_dispatch:
+    inputs:
+      level:
+        description: "level to render"
+        default: "C1"
+      methods:
+        description: "JSON list of methods"
+        default: '["now","full"]'
+
+concurrency:
+  group: voice-test
+  cancel-in-progress: false
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        method: ${{ fromJSON(inputs.methods) }}
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/cache/restore@v4
+        with:
+          path: node_modules
+          key: deps-v1-${{ hashFiles('package.json') }}
+      - env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: "skip"
+        run: |
+          if [ ! -d node_modules/kokoro-js ]; then npm install --no-audit --no-fund; fi
+      - env:
+          SOURCE_URL: ${{ secrets.SOURCE_URL }}
+          TEST_LEVEL: ${{ inputs.level }}
+          BUDGET_MINUTES: "30"
+        run: node voicetest.mjs ${{ matrix.method }} ${{ matrix.shard }} 10 out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-${{ matrix.method }}-${{ matrix.shard }}
+          path: out
+          retention-days: 3
