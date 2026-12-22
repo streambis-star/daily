@@ -19,6 +19,10 @@ export const LEVELS = ["A2", "B1", "A1", "B2", "C1"]; // A2 is the default level
 const SENTENCE_GAP = 0.06; // seconds of silence between sentences
 const TITLE_GAP = 0.25; // seconds of silence after the title
 const MAX_PART = 240; // characters per model call (the model stops reading after ~27 s of speech)
+const TARGET_LUFS = -15; // loudness of every clip (owner choice 2026-12-22: about twice as loud as before)
+const MP3_LOSS = 0.4; // the 48 kbps mp3 measures about 0.4 LU quieter than the samples it was made from (12/22 test)
+const PEAK_CEILING = 0.71; // highest allowed sample (about -3 dBFS): the 48 kbps mp3 overshoots by up to ~2.5 dB
+const MAX_GAIN_DB = 24;
 
 // ---------- text helpers (must match the page's own sentence split) ----------
 export const textHash = (parts) => crypto.createHash("sha256").update(parts.join("\n")).digest("hex");
@@ -117,6 +121,76 @@ export function assignShards(tasks, total) {
 }
 
 // ---------- audio ----------
+// Integrated loudness (ITU-R BS.1770: K-weighting, 400 ms blocks, -70 LUFS and -10 LU gates).
+function biquad(x, b0, b1, b2, a1, a2) {
+  const y = new Float64Array(x.length);
+  let x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+  for (let i = 0; i < x.length; i++) {
+    const v = b0 * x[i] + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+    x2 = x1; x1 = x[i]; y2 = y1; y1 = v; y[i] = v;
+  }
+  return y;
+}
+export function loudness(samples, rate) {
+  let K = Math.tan((Math.PI * 1681.974450955533) / rate);
+  const Q1 = 0.7071752369554196, Vh = Math.pow(10, 3.999843853973347 / 20), Vb = Math.pow(Vh, 0.4996667741545416);
+  let a0 = 1 + K / Q1 + K * K;
+  let y = biquad(samples, (Vh + (Vb * K) / Q1 + K * K) / a0, (2 * (K * K - Vh)) / a0, (Vh - (Vb * K) / Q1 + K * K) / a0,
+    (2 * (K * K - 1)) / a0, (1 - K / Q1 + K * K) / a0);
+  K = Math.tan((Math.PI * 38.13547087602444) / rate);
+  const Q2 = 0.5003270373238773;
+  a0 = 1 + K / Q2 + K * K;
+  y = biquad(y, 1, -2, 1, (2 * (K * K - 1)) / a0, (1 - K / Q2 + K * K) / a0);
+  const block = Math.round(0.4 * rate), step = Math.round(0.1 * rate), z = [];
+  for (let s = 0; s + block <= y.length; s += step) {
+    let e = 0;
+    for (let i = s; i < s + block; i++) e += y[i] * y[i];
+    z.push(e / block);
+  }
+  const lk = (v) => -0.691 + 10 * Math.log10(v);
+  const mean = (a) => a.reduce((p, q) => p + q, 0) / a.length;
+  const abs = z.filter((v) => v > 0 && lk(v) > -70);
+  if (!abs.length) return -Infinity;
+  const rel = lk(mean(abs)) - 10;
+  const gated = abs.filter((v) => lk(v) > rel);
+  return lk(mean(gated.length ? gated : abs));
+}
+// Gain then a look-ahead peak limiter (3 ms attack, 80 ms release) so no sample passes PEAK_CEILING.
+function gainAndLimit(samples, rate, gainDb) {
+  const g = Math.pow(10, gainDb / 20), n = samples.length;
+  const x = new Float32Array(n);
+  for (let i = 0; i < n; i++) x[i] = samples[i] * g;
+  const look = Math.max(1, Math.round(0.003 * rate));
+  const need = new Float32Array(n);
+  for (let i = 0; i < n; i++) { const a = Math.abs(x[i]); need[i] = a > PEAK_CEILING ? PEAK_CEILING / a : 1; }
+  const env = new Float32Array(n), dq = new Int32Array(n);
+  let h = 0, t = 0;
+  for (let i = n - 1; i >= 0; i--) { // env[i] = min(need[i .. i+look])
+    while (t > h && need[dq[t - 1]] >= need[i]) t--;
+    dq[t++] = i;
+    while (dq[h] > i + look) h++;
+    env[i] = need[dq[h]];
+  }
+  const rel = 1 - Math.exp(-1 / (0.08 * rate)), att = 1 - Math.exp(-1 / (0.003 * rate));
+  for (let i = 1; i < n; i++) env[i] = Math.min(env[i], env[i - 1] + (1 - env[i - 1]) * rel);
+  for (let i = n - 2; i >= 0; i--) env[i] = Math.min(env[i], env[i + 1] + (1 - env[i + 1]) * att);
+  for (let i = 0; i < n; i++) x[i] *= env[i];
+  return x;
+}
+// Bring a clip to TARGET_LUFS; the limiter takes some loudness away, so correct the gain up to 6 times.
+export function normalize(samples, rate) {
+  const start = loudness(samples, rate);
+  if (!isFinite(start)) return samples;
+  const want = TARGET_LUFS + MP3_LOSS;
+  let gain = Math.min(MAX_GAIN_DB, want - start), out = samples;
+  for (let k = 0; k < 6; k++) {
+    out = gainAndLimit(samples, rate, gain);
+    const miss = want - loudness(out, rate);
+    if (Math.abs(miss) <= 0.2 || gain >= MAX_GAIN_DB) break;
+    gain = Math.min(MAX_GAIN_DB, gain + 1.5 * miss);
+  }
+  return out;
+}
 function makeEncoder() {
   const code = fs.readFileSync(require.resolve("lamejs/lame.all.js"), "utf8");
   const ctx = {};
@@ -200,7 +274,7 @@ async function main() {
     const clip = await renderClip(tts, task);
     const dir = path.join(outDir, task.voice, task.level);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, `${task.id}.mp3`), encode(clip.samples, clip.rate));
+    fs.writeFileSync(path.join(dir, `${task.id}.mp3`), encode(normalize(clip.samples, clip.rate), clip.rate));
     // hash = fingerprint of the exact words this clip speaks (one line per part), so the page that uses the clip
     // can check, before it goes live, that its words are the same
     fs.writeFileSync(
