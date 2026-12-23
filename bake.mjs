@@ -6,6 +6,10 @@
 // The source page address comes from the SOURCE_URL environment variable (a repository secret).
 // Every clip is spoken one sentence at a time, so long texts are read to the end, and a small
 // .json file next to each .mp3 records when each sentence starts.
+//
+// Next to the page there can be talk/<level>.json: {"stamp", "items": {"<id>": ["line", ...]}} = the same item told in
+// a talking style. When it is there (and made for this very page) the clip speaks those lines instead of the body, with
+// a pace and a pause of their own for every line; the .json then says "talk": true. No such file = the body, as before.
 import fs from "fs";
 import path from "path";
 import vm from "vm";
@@ -56,7 +60,57 @@ function splitLong(sentence) {
   return out;
 }
 
+// ---------- talking style ----------
+export const TALK_TITLE_GAP = 0.45; // after the title, before the first talk line
+// How one talk line is said: a little slower for short, weighty lines, a little quicker for long ones, and a pause that
+// fits what comes next. No randomness: the same line always gets the same pace (the page's checker computes it again).
+export function linePace(line, next) {
+  const count = (s) => (String(s || "").match(/[A-Za-z0-9$][^\s]*/g) || []).length;
+  const words = count(line);
+  const speed = /\.\.\./.test(line) || words <= 3 ? 0.92 : words >= 11 ? 1.04 : 1;
+  let gap = words <= 3 ? 0.36 : /\?["”’]?$/.test(line) ? 0.38 : /!["”’]?$/.test(line) ? 0.42 : /\.\.\./.test(line) ? 0.4 : 0.28;
+  if (next && count(next) <= 4) gap = Math.max(gap, 0.44); // a short line after this one is a punch line
+  return { speed, gap };
+}
+// Cuts the silence the model leaves at both ends, so that the pause between two lines is really the one above.
+export function trimSilence(a, rate) {
+  const w = Math.round(0.01 * rate);
+  const loud = (i) => {
+    let m = 0;
+    for (let k = i; k < Math.min(a.length, i + w); k++) m = Math.max(m, Math.abs(a[k]));
+    return m > 0.012;
+  };
+  let s = 0, e = a.length;
+  while (s < e && !loud(s)) s += w;
+  while (e > s && !loud(Math.max(0, e - w))) e -= w;
+  return e > s ? a.slice(Math.max(0, s - 2 * w), Math.min(a.length, e + 5 * w)) : a;
+}
+
 // ---------- source ----------
+// The talk files are optional: whatever goes wrong here, the clip simply speaks the body.
+export async function readTalk(url, stamp) {
+  const talk = {};
+  for (const level of LEVELS) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const r = await fetch(new URL(`talk/${level}.json?v=${encodeURIComponent(stamp)}`, url), { headers: { "Cache-Control": "no-cache" } });
+        if (r.status === 404) break;
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const j = await r.json();
+        if (j && j.stamp === stamp && j.items && typeof j.items === "object") talk[level] = j.items;
+        break;
+      } catch (e) {
+        if (attempt < 3) await new Promise((res) => setTimeout(res, 2000 * attempt));
+      }
+    }
+  }
+  return talk;
+}
+export function talkFor(src, id, level) {
+  const lines = src.talk && src.talk[level] && src.talk[level][String(id)];
+  return Array.isArray(lines) && lines.length > 1 && lines.every((x) => typeof x === "string" && /[A-Za-z0-9]/.test(x) && x.length <= MAX_PART) ? lines : null;
+}
+
 export async function readSource(url) {
   if (!url) throw new Error("SOURCE_URL is not set");
   let html = "";
@@ -71,7 +125,9 @@ export async function readSource(url) {
       await new Promise((res) => setTimeout(res, 5000 * attempt));
     }
   }
-  return parseSource(html);
+  const src = parseSource(html);
+  src.talk = await readTalk(url, src.stamp);
+  return src;
 }
 
 export function parseSource(html) {
@@ -94,9 +150,10 @@ export function buildTasks(src) {
   for (const level of LEVELS) {
     for (const item of src.items) {
       const t = textFor(src, item, level);
-      const parts = [`Story ${item.id}. ${t.title}.`, ...splitSentences(t.body).map((p) => p.trim())];
+      const talk = talkFor(src, item.id, level);
+      const parts = [`Story ${item.id}. ${t.title}.`, ...(talk || splitSentences(t.body).map((p) => p.trim()))];
       const chars = parts.reduce((a, p) => a + p.length, 0);
-      for (const voice of VOICES) tasks.push({ voice, level, id: item.id, parts, chars });
+      for (const voice of VOICES) tasks.push({ voice, level, id: item.id, parts, chars, talk: Boolean(talk) });
     }
   }
   return tasks;
@@ -223,13 +280,15 @@ export async function renderClip(tts, task) {
     starts.push(Number(t.toFixed(3)));
     const text = task.parts[i];
     if (!/[A-Za-z0-9]/.test(text)) continue;
+    const pace = task.talk && i > 0 ? linePace(text, task.parts[i + 1]) : null;
     for (const sub of splitLong(text)) {
-      const a = await tts.generate(sub, { voice: task.voice });
+      const a = await tts.generate(sub, { voice: task.voice, speed: pace ? pace.speed : 1 });
       rate = a.sampling_rate;
-      pieces.push(a.audio);
-      t += a.audio.length / rate;
+      const said = pace ? trimSilence(a.audio, rate) : a.audio;
+      pieces.push(said);
+      t += said.length / rate;
     }
-    const gap = i === 0 ? TITLE_GAP : SENTENCE_GAP;
+    const gap = pace ? pace.gap : i === 0 ? (task.talk ? TALK_TITLE_GAP : TITLE_GAP) : SENTENCE_GAP;
     pieces.push(new Float32Array(Math.round(gap * rate)));
     t += gap;
   }
@@ -247,7 +306,8 @@ async function main() {
   const [cmd, a1, a2, a3] = process.argv.slice(2);
   const src = await readSource(process.env.SOURCE_URL);
   if (cmd === "info") {
-    console.log(JSON.stringify({ stamp: src.stamp, edition: src.edition, items: src.items.length }));
+    const talk = Object.values(src.talk).reduce((n, x) => n + Object.keys(x).length, 0);
+    console.log(JSON.stringify({ stamp: src.stamp, edition: src.edition, items: src.items.length, talk }));
     return;
   }
   if (cmd !== "run") throw new Error("usage: node bake.mjs info | run <shard> <total> <dir>");
@@ -255,6 +315,7 @@ async function main() {
   const wantStamp = process.env.EXPECT_STAMP || "";
   if (wantStamp && wantStamp !== src.stamp) throw new Error("source changed since the check step; stopping");
   const mine = assignShards(buildTasks(src), total)[shard] || [];
+  console.log(`${mine.length} clips, ${mine.filter((x) => x.talk).length} of them in the talking style`);
   const deadline = Date.now() + parseFloat(process.env.BUDGET_MINUTES || "55") * 60000;
 
   const { KokoroTTS } = await import("kokoro-js");
@@ -279,7 +340,7 @@ async function main() {
     // can check, before it goes live, that its words are the same
     fs.writeFileSync(
       path.join(dir, `${task.id}.json`),
-      JSON.stringify({ stamp: src.stamp, starts: clip.starts, duration: clip.duration, hash: textHash(task.parts) })
+      JSON.stringify({ stamp: src.stamp, starts: clip.starts, duration: clip.duration, hash: textHash(task.parts), ...(task.talk ? { talk: true } : {}) })
     );
     done++;
     if (done % 10 === 0) console.log(`${done}/${mine.length} clips · ${Math.round((Date.now() - started) / 1000)}s`);
