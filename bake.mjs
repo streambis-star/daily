@@ -5,7 +5,7 @@
 //
 // The source page address comes from the SOURCE_URL environment variable (a repository secret).
 // Every clip is spoken one sentence at a time, so long texts are read to the end, and a small
-// .json file next to each .mp3 records when each sentence starts.
+// .json file next to each .mp3 records when each sentence starts, and when its sound ends ("ends").
 //
 // Next to the page there can be talk/<level>.json: {"stamp", "items": {"<id>": ["line", ...]}} = the same item told in
 // a talking style. When it is there (and made for this very page) the clip speaks those lines instead of the body, with
@@ -84,6 +84,20 @@ export function trimSilence(a, rate) {
   while (s < e && !loud(s)) s += w;
   while (e > s && !loud(Math.max(0, e - w))) e -= w;
   return e > s ? a.slice(Math.max(0, s - 2 * w), Math.min(a.length, e + 5 * w)) : a;
+}
+
+// When the sound of every part is really over, in seconds of the finished mp3. The model leaves 0.4 to 1 s of silence at
+// the end of a sentence, so the start of the next one says little about it. The encoder shifts the sound by MP3_DELAY.
+export const MP3_DELAY = 0.046;
+export function soundEnds(samples, rate, starts) {
+  const w = Math.round(0.01 * rate);
+  return starts.map((s, i) => {
+    const from = Math.round(s * rate), to = i + 1 < starts.length ? Math.round(starts[i + 1] * rate) : samples.length;
+    for (let e = to; e > from; e -= w) {
+      for (let k = Math.max(from, e - w); k < e; k++) if (Math.abs(samples[k]) > 0.012) return Number((e / rate + MP3_DELAY).toFixed(3));
+    }
+    return s; // nothing said here
+  });
 }
 
 // ---------- source ----------
@@ -335,12 +349,13 @@ async function main() {
     const clip = await renderClip(tts, task);
     const dir = path.join(outDir, task.voice, task.level);
     fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, `${task.id}.mp3`), encode(normalize(clip.samples, clip.rate), clip.rate));
+    const sound = normalize(clip.samples, clip.rate);
+    fs.writeFileSync(path.join(dir, `${task.id}.mp3`), encode(sound, clip.rate));
     // hash = fingerprint of the exact words this clip speaks (one line per part), so the page that uses the clip
     // can check, before it goes live, that its words are the same
     fs.writeFileSync(
       path.join(dir, `${task.id}.json`),
-      JSON.stringify({ stamp: src.stamp, starts: clip.starts, duration: clip.duration, hash: textHash(task.parts), ...(task.talk ? { talk: true } : {}) })
+      JSON.stringify({ stamp: src.stamp, starts: clip.starts, ends: soundEnds(sound, clip.rate, clip.starts), duration: clip.duration, hash: textHash(task.parts), ...(task.talk ? { talk: true } : {}) })
     );
     done++;
     if (done % 10 === 0) console.log(`${done}/${mine.length} clips · ${Math.round((Date.now() - started) / 1000)}s`);
