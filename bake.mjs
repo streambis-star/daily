@@ -31,10 +31,33 @@ const MAX_GAIN_DB = 24;
 // ---------- text helpers (must match the page's own sentence split) ----------
 export const textHash = (parts) => crypto.createHash("sha256").update(parts.join("\n")).digest("hex");
 
+// One sentence per piece. The same function, letter for letter, in the page, in the voice check and in the voice program.
+// A mark ends a sentence only when a space and the start of a new sentence follow: 6.5, U.S., N.Y., Cars.com, Mr. do not.
 export function splitSentences(text) {
   const src = String(text || "");
-  const parts = src.match(/[^.!?]+(?:[.!?]+["”’)\]]*)?\s*|[.!?]+\s*/g);
-  return parts && parts.length && parts.join("") === src ? parts : [src];
+  const parts = [];
+  const marks = /[.!?]+["”'’)\]]*(?=\s|$)/g;
+  let from = 0, m;
+  while ((m = marks.exec(src))) {
+    const space = /^\s*/.exec(src.slice(marks.lastIndex))[0];
+    const end = marks.lastIndex + space.length;
+    const next = (/^["“'‘(\[]*(\S+)/.exec(src.slice(end)) || ["", ""])[1];
+    if (next && !endsSentence(src.slice(from, marks.lastIndex), next)) continue;
+    parts.push(src.slice(from, end));
+    from = end;
+  }
+  if (from < src.length) parts.push(src.slice(from));
+  return parts.length && parts.join("") === src ? parts : [src];
+}
+function endsSentence(piece, next) {
+  if (/^(?:[a-z](?![A-Z])|[,;:&–—-])/.test(next)) return false; // the sentence simply goes on
+  const last = (/(\S+)$/.exec(piece) || ["", ""])[1].replace(/^["“'‘(\[]+/, "");
+  if (/^(?:Mr|Mrs|Ms|Dr|Prof|St|Mt|Ft|Gen|Sen|Rep|Gov|Lt|Col|Capt|Cmdr|Sgt|Maj|Adm|Rev|Hon|Pres|vs|Messrs)\.$/.test(last)) return false; // a name follows
+  if (/^(?:Nos?|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec|Fig|Vol|approx)\.$/.test(last)) return !/^[$£€]?\d/.test(next); // a number follows
+  if (/^(?:a\.m|p\.m)\.$/i.test(last)) return !/^(?:(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day|E[SD]?T|P[SD]?T|C[SD]?T|M[SD]?T|GMT|UTC|BST|CET|KST|JST|I[SD]T)\b/.test(next);
+  // U.S. N.Y. Ph.D. Inc. Jr. and initials (John F. Kennedy): over only when a usual first word of a sentence follows
+  if (/^(?:[A-Z]\.|(?:[A-Za-z]{1,2}\.){2,}|(?:Inc|Corp|Ltd|Co|Bros|Jr|Sr)\.)$/.test(last)) return /^(?:The|This|That|These|Those|There|Then|They|Their|It|Its|In|If|Is|He|His|She|Her|We|Our|You|But|And|Or|So|A|An|As|At|After|All|Also|Although|Another|Because|Before|Both|By|During|Each|Even|Experts|Officials|For|From|However|Many|Meanwhile|More|Most|Now|On|Once|One|Only|Other|Over|People|Police|Researchers|Scientists|Several|Since|Some|Still|To|Today|Two|Under|Until|What|When|Where|Which|While|Who|Why|With|Without|Yet)\b/.test(next);
+  return true;
 }
 
 function splitLong(sentence) {
@@ -319,6 +342,14 @@ export async function renderClip(tts, task) {
 async function main() {
   const [cmd, a1, a2, a3] = process.argv.slice(2);
   const src = await readSource(process.env.SOURCE_URL);
+  // AS_STAMP: say the same page once more, reading the article itself, as a new set with a stamp of its own (so no player
+  // mixes it with the old set it has kept). Only for the edition that is out now.
+  const asStamp = process.env.AS_STAMP || "";
+  if (asStamp) {
+    if (!/^\d{4}-\d{2}-\d{2}-\d{10}$/.test(asStamp) || !asStamp.startsWith(src.edition + "-") || asStamp === src.stamp) throw new Error("AS_STAMP does not fit this edition");
+    src.stamp = asStamp;
+    src.talk = {};
+  }
   if (cmd === "info") {
     const talk = Object.values(src.talk).reduce((n, x) => n + Object.keys(x).length, 0);
     console.log(JSON.stringify({ stamp: src.stamp, edition: src.edition, items: src.items.length, talk }));
